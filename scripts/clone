@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# clone — Clone a GitHub repo as bare + worktree, remote named after owner.
+# Requires: git, gh, gum.
+# Outputs the worktree path on stdout.
+
+set -euo pipefail
+
+# ─── Options ──────────────────────────────────────────────────────────────────
+
+DEBUG=false
+
+ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --debug) DEBUG=true ;;
+    *) ARGS+=("$arg") ;;
+  esac
+done
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+log_info()  { $DEBUG && gum log --level info "$@" >&2 || true; }
+log_warn()  { $DEBUG && gum log --level warn "$@" >&2 || true; }
+log_error() { gum log --level error "$@" >&2; }
+
+usage() {
+  gum style \
+    --foreground "#cba6f7" --border-foreground "#cba6f7" --border rounded \
+    --padding "1 2" \
+    "$(gum style --bold "clone")" \
+    "" \
+    "Usage: clone [--debug] <owner/repo>" \
+    "" \
+    "Clone a GitHub repository as a bare clone and set up a worktree" \
+    "for the default branch. The remote is named after the owner." \
+    "" \
+    "Options:" \
+    "  --debug  Show verbose logs during clone" \
+    "" \
+    "Examples:" \
+    "  clone jenkinsci/jenkins" \
+    "  clone --debug jenkinsci/jenkins" \
+    "" \
+    "Environment:" \
+    "  WORKSPACE_DIR  Target root (default: \$HOME/workspace)" >&2
+  exit 1
+}
+
+# ─── Configuration ────────────────────────────────────────────────────────────
+
+: "${WORKSPACE_DIR:=$HOME/workspace}"
+
+# ─── Arg parsing ──────────────────────────────────────────────────────────────
+
+ARG="${ARGS[0]:-}"
+
+if [[ -z "$ARG" || "$ARG" == "-h" || "$ARG" == "--help" ]]; then
+  usage
+fi
+
+# Accept owner/repo or full URL
+if [[ "$ARG" == *"github.com"* || "$ARG" == *"git@"* ]]; then
+  OWNER=$(echo "$ARG" | sed -nE 's#.*github.com[/:]([^/]+)/([^/]+).*#\1#p')
+  REPO=$(echo "$ARG" | sed -nE 's#.*github.com[/:]([^/]+)/([^/]+).*#\2#p')
+else
+  OWNER=$(echo "$ARG" | sed -nE 's#^([^/]+)/([^/]+)$#\1#p')
+  REPO=$(echo "$ARG" | sed -nE 's#^([^/]+)/([^/]+)$#\2#p')
+fi
+
+if [[ -z "$OWNER" || -z "$REPO" ]]; then
+  log_error "Could not extract owner and repository name from:"
+  log_error "  $ARG"
+  usage
+fi
+
+# ─── Dependency check ─────────────────────────────────────────────────────────
+
+for cmd in git gh gum; do
+  if ! command -v "$cmd" &>/dev/null; then
+    echo "ERROR: Required command not found: $cmd" >&2
+    exit 1
+  fi
+done
+
+# ─── Workspace check ──────────────────────────────────────────────────────────
+
+if [[ ! -d "$WORKSPACE_DIR" ]]; then
+  log_error "WORKSPACE_DIR does not exist: ${WORKSPACE_DIR}"
+  log_error "Set WORKSPACE_DIR to a valid directory and try again."
+  exit 1
+fi
+
+# ─── Paths ────────────────────────────────────────────────────────────────────
+
+BARE_DIR="${WORKSPACE_DIR}/${OWNER}/${REPO}/.bare"
+WORKTREE_DIR="${WORKSPACE_DIR}/${OWNER}/${REPO}"
+
+# ─── Resolve worktree path from an existing bare clone ───────────────────────
+
+resolve_worktree() {
+  git --git-dir="$BARE_DIR" worktree list --porcelain 2>/dev/null | \
+    grep '^worktree ' | \
+    grep -v '/.bare$' | \
+    head -1 | \
+    sed 's/^worktree //'
+}
+
+# ─── Already cloned? → print path, exit cleanly ─────────────────────────────
+
+if [[ -d "$BARE_DIR" ]]; then
+  WT=$(resolve_worktree)
+  if [[ -n "$WT" ]]; then
+    command -v zoxide &>/dev/null && zoxide add "$WT" &>/dev/null || true
+    echo "$WT"
+    exit 0
+  fi
+  log_error "Already cloned at ${BARE_DIR} but no worktree found"
+  exit 1
+fi
+
+# ─── Default branch ───────────────────────────────────────────────────────────
+
+DEFAULT_BRANCH=$(gh repo view "${OWNER}/${REPO}" --json defaultBranchRef --jq '.defaultBranchRef.name' 2>/dev/null || true)
+
+if [[ -z "$DEFAULT_BRANCH" ]]; then
+  DEFAULT_BRANCH=$(git ls-remote --symref "https://github.com/${OWNER}/${REPO}" HEAD 2>/dev/null | \
+    sed -n 's|^ref: refs/heads/\(.*\)\tHEAD|\1|p')
+fi
+
+if [[ -z "$DEFAULT_BRANCH" ]]; then
+  log_error "Unable to determine the default branch of ${OWNER}/${REPO}"
+  exit 1
+fi
+
+# ─── Summary ──────────────────────────────────────────────────────────────────
+
+$DEBUG && gum style \
+  --border rounded --border-foreground "#cba6f7" --padding "0 2" \
+  "$(gum style --bold --foreground "#cba6f7" "clone")" \
+  "" \
+  "  Owner    : ${OWNER}" \
+  "  Repo     : ${REPO}" \
+  "  Branch   : ${DEFAULT_BRANCH}" \
+  "  Bare     : ${BARE_DIR}" \
+  "  Worktree : ${WORKTREE_DIR}/${DEFAULT_BRANCH}" \
+  "  Remote   : ${OWNER}" >&2 || true
+
+# ─── Clone ────────────────────────────────────────────────────────────────────
+
+gum spin --spinner dot --title "Cloning ${OWNER}/${REPO}…" -- bash -c "$(cat <<GITSCRIPT
+set -euo pipefail
+mkdir -p "$WORKTREE_DIR"
+git clone --bare --quiet "https://github.com/${OWNER}/${REPO}" "$BARE_DIR" >/dev/null
+git --git-dir="$BARE_DIR" remote rename origin "$OWNER" >/dev/null
+git --git-dir="$BARE_DIR" config "remote.${OWNER}.fetch" "+refs/heads/*:refs/remotes/${OWNER}/*" >/dev/null
+git --git-dir="$BARE_DIR" update-ref "refs/remotes/${OWNER}/${DEFAULT_BRANCH}" "refs/heads/${DEFAULT_BRANCH}" >/dev/null
+git --git-dir="$BARE_DIR" branch --set-upstream-to="${OWNER}/${DEFAULT_BRANCH}" "${DEFAULT_BRANCH}" >/dev/null
+git --git-dir="$BARE_DIR" worktree add --quiet "${WORKTREE_DIR}/${DEFAULT_BRANCH}" "$DEFAULT_BRANCH" >/dev/null
+GITSCRIPT
+)" || {
+  log_error "Clone failed"
+  exit 1
+}
+
+WT="${WORKTREE_DIR}/${DEFAULT_BRANCH}"
+command -v zoxide &>/dev/null && zoxide add "$WT" &>/dev/null || true
+
+echo "$WT"
