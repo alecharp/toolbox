@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# sort-photos — Copy JPG/NEF files from a source folder into YYYY/MM subfolders,
+# preserving original timestamps. Requires: exiftool, gum.
+
+set -euo pipefail
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+log_info() { gum log --level info "$@"; }
+log_warn() { gum log --level warn "$@"; }
+log_error() { gum log --level error "$@"; }
+
+usage() {
+  gum style \
+    --foreground "#cba6f7" --border-foreground "#cba6f7" --border rounded \
+    --padding "1 2" \
+    "$(gum style --bold "sort-photos")" \
+    "" \
+    "Usage: sort-photos [--skip|--rename|--replace] <source> <output>" \
+    "" \
+    "  Recursively copies JPG and NEF files from <source>" \
+    "  into <output>/YYYY/MM/, sorted by EXIF capture date." \
+    "  Original file timestamps are preserved on the copies." \
+    "" \
+    "Conflict options (default: --skip):" \
+    "  --skip     Leave the existing file untouched, skip the incoming one." \
+    "  --rename   Save the incoming file with a _2, _3 … suffix." \
+    "  --replace  Overwrite the existing file with the incoming one."
+  exit 1
+}
+
+# ─── Option parsing ───────────────────────────────────────────────────────────
+
+CONFLICT="skip" # default
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --skip)
+    CONFLICT="skip"
+    shift
+    ;;
+  --rename)
+    CONFLICT="rename"
+    shift
+    ;;
+  --replace)
+    CONFLICT="replace"
+    shift
+    ;;
+  --)
+    shift
+    break
+    ;;
+  -*)
+    # Need gum available for error; fall back to plain echo if not yet found
+    if command -v gum &>/dev/null; then
+      log_error "Unknown option: $1"
+    else
+      echo "ERROR: Unknown option: $1" >&2
+    fi
+    usage
+    ;;
+  *) break ;;
+  esac
+done
+
+# ─── Positional args ──────────────────────────────────────────────────────────
+
+[[ $# -lt 2 ]] && usage
+
+SRC="${1%/}"
+DST="${2%/}"
+
+# ─── Dependency check ─────────────────────────────────────────────────────────
+
+for cmd in exiftool gum; do
+  if ! command -v "$cmd" &>/dev/null; then
+    echo "ERROR: Required command not found: $cmd" >&2
+    exit 1
+  fi
+done
+
+# ─── Source validation ────────────────────────────────────────────────────────
+
+if [[ ! -d "$SRC" ]]; then
+  log_error "Source folder not found: $SRC"
+  exit 1
+fi
+
+mkdir -p "$DST"
+
+# ─── Banner ───────────────────────────────────────────────────────────────────
+
+CONFLICT_COLOR="#f9e2af"                                   # yellow  = skip
+[[ "$CONFLICT" == "rename" ]] && CONFLICT_COLOR="#89b4fa"  # blue
+[[ "$CONFLICT" == "replace" ]] && CONFLICT_COLOR="#f38ba8" # red
+
+gum style \
+  --border rounded --border-foreground "#cba6f7" --padding "0 2" \
+  "$(gum style --bold --foreground "#cba6f7" "sort-photos")" \
+  "" \
+  "  Source  : $SRC" \
+  "  Output  : $DST" \
+  "  Conflict: $(gum style --bold --foreground "$CONFLICT_COLOR" "$CONFLICT")"
+echo ""
+
+# ─── Discover files ───────────────────────────────────────────────────────────
+
+log_info "Scanning $SRC for JPG/NEF files…"
+
+mapfile -d '' FILES < <(
+  find "$SRC" -type f \( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.nef" \) -print0 |
+    sort -z
+)
+
+TOTAL=${#FILES[@]}
+
+if [[ $TOTAL -eq 0 ]]; then
+  log_warn "No JPG or NEF files found in $SRC"
+  exit 0
+fi
+
+log_info "Found $TOTAL file(s) to process."
+echo ""
+
+# ─── Process files ────────────────────────────────────────────────────────────
+
+COPIED=0
+SKIPPED=0
+REPLACED=0
+RENAMED=0
+ERRORS=0
+
+# Warnings and errors are buffered here and printed after the progress bar ends,
+# so they never interrupt the in-place bar rendering.
+WARNINGS=()
+ERRS=()
+
+for i in "${!FILES[@]}"; do
+  FILE="${FILES[$i]}"
+  BASENAME="$(basename "$FILE")"
+  IDX=$((i + 1))
+
+  # ── Inline progress bar ──
+  PCT=$((IDX * 100 / TOTAL))
+  BAR_WIDTH=40
+  FILLED=$((PCT * BAR_WIDTH / 100))
+  EMPTY=$((BAR_WIDTH - FILLED))
+  BAR="$(printf '%0.s█' $(seq 1 "$FILLED" 2>/dev/null))$(printf '%0.s░' $(seq 1 "$EMPTY" 2>/dev/null))"
+  printf "\r  %s %3d%% (%d/%d) — %s          " \
+    "$(gum style --foreground "#cba6f7" "$BAR")" \
+    "$PCT" "$IDX" "$TOTAL" \
+    "$(gum style --faint "$BASENAME")"
+
+  # ── EXIF date resolution ──
+  EXIF_DATE="$(exiftool -s3 -d "%Y-%m-%d %H:%M:%S" -DateTimeOriginal "$FILE" 2>/dev/null)"
+  if [[ -z "$EXIF_DATE" || "$EXIF_DATE" =~ ^0000 ]]; then
+    EXIF_DATE="$(exiftool -s3 -d "%Y-%m-%d %H:%M:%S" -CreateDate "$FILE" 2>/dev/null)"
+  fi
+
+  if [[ -z "$EXIF_DATE" || "$EXIF_DATE" =~ ^0000 ]]; then
+    EXIF_DATE="$(date -r "$FILE" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || stat -f "%Sm" -t "%Y-%m-%d %H:%M:%S" "$FILE" 2>/dev/null || stat -c "%y" "$FILE" 2>/dev/null | cut -c1-19)"
+    WARNINGS+=("No EXIF date for $BASENAME — used file mtime (${EXIF_DATE})")
+  fi
+
+  YEAR="${EXIF_DATE:0:4}"
+  MONTH="${EXIF_DATE:5:2}"
+
+  if ! [[ "$YEAR" =~ ^[0-9]{4}$ && "$MONTH" =~ ^(0[1-9]|1[0-2])$ ]]; then
+    ERRS+=("Could not parse a valid date for $BASENAME — skipped.")
+    ((ERRORS++)) || true
+    continue
+  fi
+
+  TARGET_DIR="$DST/$YEAR/$MONTH"
+  mkdir -p "$TARGET_DIR"
+  TARGET="$TARGET_DIR/$BASENAME"
+
+  # ── Collision handling ──
+  if [[ -e "$TARGET" ]]; then
+    case "$CONFLICT" in
+
+    skip)
+      WARNINGS+=("$(gum style --foreground "#f9e2af" "SKIP")    $BASENAME → already exists at $YEAR/$MONTH/")
+      ((SKIPPED++)) || true
+      continue
+      ;;
+
+    rename)
+      EXT="${BASENAME##*.}"
+      BASE_NO_EXT="${BASENAME%.*}"
+      COUNTER=2
+      while [[ -e "$TARGET_DIR/${BASE_NO_EXT}_${COUNTER}.${EXT}" ]]; do
+        ((COUNTER++))
+      done
+      TARGET="$TARGET_DIR/${BASE_NO_EXT}_${COUNTER}.${EXT}"
+      WARNINGS+=("$(gum style --foreground "#89b4fa" "RENAME")  $BASENAME → $(basename "$TARGET") in $YEAR/$MONTH/")
+      ((RENAMED++)) || true
+      ;;
+
+    replace)
+      WARNINGS+=("$(gum style --foreground "#f38ba8" "REPLACE") $BASENAME → overwriting existing file in $YEAR/$MONTH/")
+      ((REPLACED++)) || true
+      # TARGET stays the same; cp will overwrite
+      ;;
+    esac
+  fi
+
+  # ── Copy + preserve timestamps ──
+  if cp "$FILE" "$TARGET"; then
+    touch -r "$FILE" "$TARGET"
+    ((COPIED++)) || true
+  else
+    ERRS+=("Failed to copy $BASENAME")
+    ((ERRORS++)) || true
+  fi
+done
+
+# End the progress bar line, then flush buffered messages
+printf "\n"
+
+if [[ ${#WARNINGS[@]} -gt 0 ]]; then
+  echo ""
+  for msg in "${WARNINGS[@]}"; do
+    log_warn "$msg"
+  done
+fi
+
+if [[ ${#ERRS[@]} -gt 0 ]]; then
+  echo ""
+  for msg in "${ERRS[@]}"; do
+    log_error "$msg"
+  done
+fi
+
+# ─── Summary ──────────────────────────────────────────────────────────────────
+
+echo ""
+gum style \
+  --border rounded --border-foreground "#cba6f7" --padding "1 2" \
+  "$(gum style --bold --foreground "#cba6f7" "✔  Done")" \
+  "" \
+  "$(gum style --foreground "#a6e3a1" "Copied   : $COPIED")" \
+  "$(gum style --foreground "#f9e2af" "Skipped  : $SKIPPED")" \
+  "$(gum style --foreground "#89b4fa" "Renamed  : $RENAMED")" \
+  "$(gum style --foreground "#f38ba8" "Replaced : $REPLACED")" \
+  "$(gum style --foreground "#f38ba8" "Errors   : $ERRORS")" \
+  "" \
+  "Output   : $DST"
